@@ -74,23 +74,47 @@ export class CoreStatusStore {
     this.commandPath = dir + '/core-command.json';
   }
 
-  read(): CoreStatus | undefined {
-    const parsed = this.readJson<CoreStatus>(this.statusPath);
-    return parsed;
+  /** 首次加载须在处理小艺断开意图前确定连接状态。 */
+  readInitial(): CoreStatus | undefined {
+    try {
+      const status = JSON.parse(fileIo.readTextSync(this.statusPath)) as CoreStatus;
+      if (status === null) {
+        return undefined;
+      }
+      try {
+        status.fileAgeMs = this.ageFromMtime(fileIo.statSync(this.statusPath).mtime);
+      } catch (_err) {
+        status.fileAgeMs = Number.MAX_SAFE_INTEGER;
+      }
+      return status;
+    } catch (_err) {
+      return undefined;
+    }
+  }
+
+  async read(): Promise<CoreStatus | undefined> {
+    try {
+      const raw: string = await fileIo.readText(this.statusPath);
+      const status = JSON.parse(raw) as CoreStatus;
+      if (status === null) {
+        return undefined;
+      }
+      status.fileAgeMs = await this.ageOf(this.statusPath);
+      return status;
+    } catch (_err) {
+      return undefined;
+    }
   }
 
   /** 活跃连接明细（由扩展每秒写出） */
-  readConnections(): ConnectionsSnapshot | undefined {
-    const raw = this.readText(this.connectionsPath);
-    if (raw === undefined) {
-      return undefined;
-    }
+  async readConnections(): Promise<ConnectionsSnapshot | undefined> {
     try {
+      const raw: string = await fileIo.readText(this.connectionsPath);
       const list = JSON.parse(raw) as CoreConnection[];
       if (list === null || list === undefined) {
         return undefined;
       }
-      return { list: list, ageMs: this.ageOf(this.connectionsPath) };
+      return { list: list, ageMs: await this.ageOf(this.connectionsPath) };
     } catch (_err) {
       return undefined;
     }
@@ -161,45 +185,20 @@ export class CoreStatusStore {
     }
   }
 
-  private readJson<T>(path: string): T | undefined {
-    const raw = this.readText(path);
-    if (raw === undefined) {
-      return undefined;
-    }
-    try {
-      const parsed = JSON.parse(raw) as T;
-      if (parsed === null || parsed === undefined) {
-        return undefined;
-      }
-      if (path === this.statusPath) {
-        const status = parsed as object as CoreStatus;
-        status.fileAgeMs = this.ageOf(path);
-      }
-      return parsed;
-    } catch (_err) {
-      return undefined;
-    }
-  }
-
-  private readText(path: string): string | undefined {
-    try {
-      const raw = fileIo.readTextSync(path);
-      return raw.length > 0 ? raw : undefined;
-    } catch (_err) {
-      return undefined;
-    }
-  }
-
   /** 文件距今毫秒数 */
-  private ageOf(path: string): number {
+  private async ageOf(path: string): Promise<number> {
     try {
-      const stat = fileIo.statSync(path);
-      // mtime 通常为秒；兼容返回毫秒的实现
-      const mtimeMs: number = stat.mtime > 100000000000 ? stat.mtime : stat.mtime * 1000;
-      return Date.now() - mtimeMs;
+      const stat = await fileIo.stat(path);
+      return this.ageFromMtime(stat.mtime);
     } catch (_err) {
       return Number.MAX_SAFE_INTEGER;
     }
+  }
+
+  private ageFromMtime(mtime: number): number {
+    // mtime 通常为秒；兼容返回毫秒的实现
+    const mtimeMs: number = mtime > 100000000000 ? mtime : mtime * 1000;
+    return Date.now() - mtimeMs;
   }
 }
 

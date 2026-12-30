@@ -90,7 +90,7 @@ export class VpnService {
     const deadline: number = Date.now() + CORE_READY_TIMEOUT_MS;
     while (Date.now() < deadline) {
       try {
-        const raw: string = fileIo.readTextSync(statusPath);
+        const raw: string = await fileIo.readText(statusPath);
         if (raw.length > 0) {
           const parsed = JSON.parse(raw) as CoreProbe;
           const running: boolean = parsed.running === true;

@@ -35,7 +35,7 @@ import { AppFilterStore } from '../services/AppFilterStore';
 import { AppCatalog } from '../services/AppCatalog';
 import { VpnService } from '../services/VpnService';
 import { LatencyTester } from '../services/LatencyTester';
-import { CoreConnection, CoreStatusStore } from '../services/CoreStatusStore';
+import { CoreConnection, CoreStatus, CoreStatusStore } from '../services/CoreStatusStore';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { Fmt } from '../common/Format';
 import { HomePage } from './HomePage';
@@ -199,6 +199,8 @@ struct Index {
   private vpnService: VpnService = new VpnService();
   private coreStatusStore?: CoreStatusStore;
   private statsTimer: number = -1;
+  private statsEpoch: number = 0;
+  private statsBusy: boolean = false;
   /** 定时更新订阅：秒级 tick 累计 + 并发防抖 */
   private subUpdateTick: number = 0;
   private subUpdating: boolean = false;
@@ -284,7 +286,7 @@ struct Index {
     this.syncAppFilterToFile();
     this.syncNodeSwitchToFile();
     // 核心状态监视器常驻运行：连接状态与上下行/连接数全部以内核心跳为真实依据
-    this.startStatsPolling();
+    this.startStatsPolling(true);
     this.reloadSubscriptions();
     const active = this.subService?.getActive();
     if (active !== null && active !== undefined) {
@@ -854,11 +856,11 @@ struct Index {
   }
 
   // ===== 真实运行数据：读取核心状态文件 =====
-  private startStatsPolling(): void {
+  private startStatsPolling(initial: boolean = false): void {
     if (this.statsTimer >= 0) {
       return;
     }
-    this.refreshCoreStatus();
+    this.refreshCoreStatus(initial);
     // 启动/回前台先补一次定时订阅检查（可能上次运行期间已到期）
     this.checkSubUpdateDue();
     // 旧存档可能还没有用量字段，启动时轻量拉一次响应头补齐
@@ -908,6 +910,7 @@ struct Index {
     // 记录进入后台的时刻，供回到前台时判断「离开了多久」
     this.hiddenAt = Date.now();
     this.stopStatsPollingTimer();
+    this.invalidateStats();
   }
 
   onPageShow(): void {
@@ -963,8 +966,32 @@ struct Index {
    * 读取核心心跳并同步真实状态。
    * 连接状态以本应用 VPN 扩展写出的心跳为准（系统 bearer 查询在部分机型上不可靠）。
    */
-  private refreshCoreStatus(): void {
-    const status = this.coreStatusStore?.read();
+  private async refreshCoreStatus(initial: boolean = false): Promise<void> {
+    if (this.statsBusy || this.connecting) {
+      return;
+    }
+    this.statsBusy = true;
+    const epoch: number = this.statsEpoch;
+    try {
+      const status: CoreStatus | undefined = initial
+        ? this.coreStatusStore?.readInitial() : await this.coreStatusStore?.read();
+      if (epoch === this.statsEpoch) {
+        await this.applyCoreStatus(status, epoch);
+      }
+    } finally {
+      if (epoch === this.statsEpoch) {
+        this.statsBusy = false;
+      }
+    }
+  }
+
+  /** 页面隐藏或切换 VPN 时，丢弃尚未返回的旧快照。 */
+  private invalidateStats(): void {
+    this.statsEpoch++;
+    this.statsBusy = false;
+  }
+
+  private async applyCoreStatus(status: CoreStatus | undefined, epoch: number): Promise<void> {
     const now: number = Date.now();
     // 心跳超过 6 秒未更新即视为核心已停止
     const staleLimit: number = 6000;
@@ -1061,7 +1088,6 @@ struct Index {
       if (status.startedAt > 0) {
         this.sessionStart = status.startedAt;
       }
-      this.refreshConnections();
       if (!this.connected) {
         this.connected = true;
         this.refreshRulesAndDns();
@@ -1069,6 +1095,9 @@ struct Index {
           this.pushEvent('VPN 已连接', '出口节点 ' + this.selectedNode, 'ok');
         }
       }
+      this.coreBaselineDone = true;
+      await this.refreshConnections(epoch);
+      return;
     } else {
       this.coreRunning = false;
       // 判据用「持久化的用户意图」而非内存里的 connected：
@@ -1095,9 +1124,9 @@ struct Index {
   }
 
   /** 读取真实连接明细（仅在内容变化时更新状态，减少重渲染） */
-  private refreshConnections(): void {
-    const snapshot = this.coreStatusStore?.readConnections();
-    if (snapshot === undefined) {
+  private async refreshConnections(epoch: number): Promise<void> {
+    const snapshot = await this.coreStatusStore?.readConnections();
+    if (epoch !== this.statsEpoch || snapshot === undefined) {
       return;
     }
     const list: CoreConnection[] = snapshot.list;
@@ -1621,6 +1650,7 @@ struct Index {
     if (this.connecting) {
       return;
     }
+    this.invalidateStats();
     this.connecting = true;
     this.statusMessage = '';
     // 连接状态由核心心跳驱动（refreshCoreStatus），此处直接据此决定连/断
